@@ -64,6 +64,9 @@ function normalizePath(path) {
     return "";
   return path.normalize("NFC").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
 }
+function shouldPreferDiskContent(diskContent, docContent, fileMtime, lastRemoteUpdate) {
+  return diskContent !== docContent && fileMtime >= lastRemoteUpdate;
+}
 
 // src/awareness.ts
 var AwarenessManager = class {
@@ -743,6 +746,72 @@ var VaultSwitcherModal = class extends import_obsidian.Modal {
 };
 
 // src/settings.ts
+var PasteInviteModal = class extends import_obsidian2.Modal {
+  constructor(app, onApply) {
+    super(app);
+    this.onApply = onApply;
+  }
+  onOpen() {
+    const { contentEl } = this;
+    contentEl.empty();
+    contentEl.createEl("h2", { text: "\u{1F4CB} Quick Import Server Invite" });
+    contentEl.createEl("p", {
+      text: "Paste the invite text copied from the Kurotsuki Sync Admin Panel (or JSON config) to auto-fill Server URL, Vault ID, and Auth Token.",
+      cls: "kurotsuki-settings-desc"
+    });
+    const textarea = contentEl.createEl("textarea", {
+      attr: {
+        rows: "6",
+        placeholder: "Server URL: wss://relay.example.com\nVault ID: my-vault\nAuth Token: kuro_...",
+        style: "width: 100%; font-family: var(--font-monospace); font-size: 12px; padding: 8px; margin-bottom: 12px;"
+      }
+    });
+    const btnRow = contentEl.createDiv({ attr: { style: "display: flex; justify-content: flex-end; gap: 8px;" } });
+    const cancelBtn = btnRow.createEl("button", { text: "Cancel" });
+    cancelBtn.addEventListener("click", () => this.close());
+    const applyBtn = btnRow.createEl("button", { text: "Apply & Connect", cls: "mod-cta" });
+    applyBtn.addEventListener("click", async () => {
+      const raw = textarea.value.trim();
+      if (!raw) {
+        new import_obsidian2.Notice("\u26A0\uFE0F Please paste an invite snippet first.");
+        return;
+      }
+      const parsed = {};
+      try {
+        const json = JSON.parse(raw);
+        if (typeof json.serverUrl === "string")
+          parsed.serverUrl = json.serverUrl.trim();
+        if (typeof json.vaultId === "string")
+          parsed.vaultId = json.vaultId.trim();
+        if (typeof json.token === "string")
+          parsed.authToken = json.token.trim();
+        if (typeof json.authToken === "string")
+          parsed.authToken = json.authToken.trim();
+      } catch {
+        for (const line of raw.split(/\r?\n/)) {
+          const urlMatch = line.match(/^\s*Server\s*URL\s*:\s*(.+)$/i);
+          if (urlMatch)
+            parsed.serverUrl = urlMatch[1].trim();
+          const vaultMatch = line.match(/^\s*(?:Vault|Room)\s*ID\s*:\s*(.+)$/i);
+          if (vaultMatch)
+            parsed.vaultId = vaultMatch[1].trim();
+          const tokenMatch = line.match(/^\s*(?:Auth\s*)?Token(?:\s*Secret)?\s*:\s*(.+)$/i);
+          if (tokenMatch)
+            parsed.authToken = tokenMatch[1].trim();
+          const userMatch = line.match(/^\s*User\s*:\s*([^(\r\n]+)/i);
+          if (userMatch)
+            parsed.userName = userMatch[1].trim();
+        }
+      }
+      if (!parsed.serverUrl && !parsed.vaultId && !parsed.authToken) {
+        new import_obsidian2.Notice("\u274C Could not detect Server URL, Vault ID, or Auth Token in pasted text.");
+        return;
+      }
+      await this.onApply(parsed);
+      this.close();
+    });
+  }
+};
 var KurotsukiSettingTab = class extends import_obsidian2.PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
@@ -772,6 +841,19 @@ var KurotsukiSettingTab = class extends import_obsidian2.PluginSettingTab {
     if (latency !== null) {
       bannerRow.createSpan({ text: ` \u2022 Ping: ${latency}ms` });
     }
+    const bannerActions = banner.createDiv({ attr: { style: "display:flex; gap:8px; margin-top:10px; flex-wrap:wrap;" } });
+    const reconnectBtn = bannerActions.createEl("button", { text: "\u{1F504} Reconnect", cls: "mod-cta" });
+    reconnectBtn.addEventListener("click", () => {
+      this.plugin.wsClient.disconnect(false);
+      this.plugin.wsClient.connect();
+      new import_obsidian2.Notice("\u{1F504} Reconnecting to relay...");
+      window.setTimeout(() => this.display(), 600);
+    });
+    const syncNowBtn = bannerActions.createEl("button", { text: "\u26A1 Sync Now" });
+    syncNowBtn.addEventListener("click", () => {
+      this.plugin.syncEngine.reconcileVault();
+      new import_obsidian2.Notice("\u26A1 Vault reconciliation triggered");
+    });
     if (role === "viewer") {
       const viewerNotice = banner.createDiv({ cls: "kurotsuki-banner-subnotice" });
       viewerNotice.textContent = "\u{1F512} Read-Only Active: Editor changes in Obsidian are locked and local saves will not overwrite the relay.";
@@ -783,6 +865,31 @@ var KurotsukiSettingTab = class extends import_obsidian2.PluginSettingTab {
       })
     );
     new import_obsidian2.Setting(containerEl).setName("\u{1F310} Server Connection").setHeading();
+    new import_obsidian2.Setting(containerEl).setName("Quick Import Invite").setDesc("Paste the connection invite from your server admin panel to auto-fill URL, Vault ID, and Token").addButton(
+      (btn) => btn.setButtonText("\u{1F4CB} Paste Invite").onClick(() => {
+        new PasteInviteModal(this.app, async (parsed) => {
+          if (parsed.serverUrl)
+            this.plugin.settings.serverUrl = parsed.serverUrl;
+          if (parsed.vaultId)
+            this.plugin.settings.vaultId = parsed.vaultId;
+          if (parsed.authToken) {
+            this.plugin.settings.authToken = parsed.authToken;
+            this.plugin.settings.activeAccountId = "";
+          }
+          if (parsed.userName && (!this.plugin.settings.userName || this.plugin.settings.userName === "Obsidian User")) {
+            this.plugin.settings.userName = parsed.userName;
+            this.plugin.awareness.updateUserProfile({ name: parsed.userName });
+          }
+          await this.plugin.saveSettings();
+          this.plugin.wsClient.disconnect(false);
+          if (this.plugin.settings.serverUrl) {
+            this.plugin.wsClient.connect();
+          }
+          new import_obsidian2.Notice("\u2705 Invite applied! Connecting to relay...");
+          this.display();
+        }).open();
+      })
+    );
     new import_obsidian2.Setting(containerEl).setName("Relay Server URL").setDesc("WebSocket or HTTP URL of your self-hosted Kurotsuki Relay server (e.g. ws://localhost:3000 or wss://relay.yourdomain.com)").addText(
       (text2) => text2.setPlaceholder("ws://localhost:3000").setValue(this.plugin.settings.serverUrl).onChange(async (val) => {
         this.plugin.settings.serverUrl = val.trim();
@@ -795,9 +902,77 @@ var KurotsukiSettingTab = class extends import_obsidian2.PluginSettingTab {
         await this.plugin.saveSettings();
       })
     );
+    const accounts = this.plugin.settings.savedAccounts ?? [];
+    new import_obsidian2.Setting(containerEl).setName("Account / Login Profile").setDesc("Choose a saved account to log in with, or save the current token as a reusable account").addDropdown((dropdown) => {
+      dropdown.addOption("", "Custom / Manual Token");
+      for (const acc of accounts) {
+        dropdown.addOption(acc.id, acc.label);
+      }
+      dropdown.setValue(this.plugin.settings.activeAccountId || "");
+      dropdown.onChange(async (accId) => {
+        this.plugin.settings.activeAccountId = accId;
+        if (accId) {
+          const selected = (this.plugin.settings.savedAccounts ?? []).find((a) => a.id === accId);
+          if (selected) {
+            this.plugin.settings.authToken = selected.authToken;
+            if (selected.userName) {
+              this.plugin.settings.userName = selected.userName;
+              this.plugin.awareness.updateUserProfile({ name: selected.userName });
+            }
+          }
+        }
+        await this.plugin.saveSettings();
+        this.plugin.wsClient.disconnect(false);
+        if (this.plugin.settings.serverUrl) {
+          this.plugin.wsClient.connect();
+        }
+        this.display();
+      });
+    }).addButton(
+      (btn) => btn.setButtonText("Save Account").onClick(async () => {
+        const token = this.plugin.settings.authToken.trim();
+        if (!token) {
+          new import_obsidian2.Notice("\u26A0\uFE0F Enter an Auth Token first before saving an account.");
+          return;
+        }
+        const label = this.plugin.settings.userName?.trim() || `Account ${accounts.length + 1}`;
+        const list = [...this.plugin.settings.savedAccounts ?? []];
+        const existing = list.find((a) => a.authToken === token);
+        if (existing) {
+          existing.label = label;
+          existing.userName = this.plugin.settings.userName;
+          this.plugin.settings.activeAccountId = existing.id;
+        } else {
+          const id2 = "acc_" + Date.now().toString(36);
+          list.push({
+            id: id2,
+            label,
+            authToken: token,
+            userName: this.plugin.settings.userName
+          });
+          this.plugin.settings.savedAccounts = list;
+          this.plugin.settings.activeAccountId = id2;
+        }
+        await this.plugin.saveSettings();
+        new import_obsidian2.Notice(`\u2705 Saved account "${label}"`);
+        this.display();
+      })
+    ).addButton(
+      (btn) => btn.setButtonText("Remove").setDisabled(!this.plugin.settings.activeAccountId).onClick(async () => {
+        const activeId = this.plugin.settings.activeAccountId;
+        if (!activeId)
+          return;
+        this.plugin.settings.savedAccounts = (this.plugin.settings.savedAccounts ?? []).filter((a) => a.id !== activeId);
+        this.plugin.settings.activeAccountId = "";
+        await this.plugin.saveSettings();
+        new import_obsidian2.Notice("\u{1F5D1}\uFE0F Removed saved account");
+        this.display();
+      })
+    );
     new import_obsidian2.Setting(containerEl).setName("Auth Token / Secret").setDesc("Optional shared password/token for private relay rooms").addText(
       (text2) => text2.setPlaceholder("Secret token").setValue(this.plugin.settings.authToken).onChange(async (val) => {
         this.plugin.settings.authToken = val.trim();
+        this.plugin.settings.activeAccountId = "";
         await this.plugin.saveSettings();
       })
     );
@@ -818,16 +993,31 @@ var KurotsukiSettingTab = class extends import_obsidian2.PluginSettingTab {
             new import_obsidian2.Notice(`\u26A0\uFE0F Le serveur ne r\xE9pond pas (HTTP ${res.status})`);
             return;
           }
-          const statsRes = await (0, import_obsidian2.requestUrl)({
-            url: `${httpBase}/api/v1/stats`,
+          const vaultId = this.plugin.settings.vaultId || "default-vault";
+          const whoamiRes = await (0, import_obsidian2.requestUrl)({
+            url: `${httpBase}/api/v1/auth/whoami?vaultId=${encodeURIComponent(vaultId)}`,
             headers: { Authorization: `Bearer ${this.plugin.settings.authToken}` },
             throw: false
           });
-          if (statsRes.status === 401) {
-            new import_obsidian2.Notice("\u274C Token / Mot de passe incorrect ! Le serveur refuse la connexion.");
+          if (whoamiRes.status === 401) {
+            new import_obsidian2.Notice(`\u274C Token invalide ou acc\xE8s refus\xE9 pour le vault "${vaultId}" !`);
             return;
           }
-          new import_obsidian2.Notice("\u2705 Connexion et mot de passe valid\xE9s !");
+          if (whoamiRes.status === 200) {
+            const info = whoamiRes.json;
+            new import_obsidian2.Notice(`\u2705 Connect\xE9 en tant que "${info.accountName || "User"}" (${info.role || "editor"} sur ${info.vaultId || vaultId}) !`);
+          } else {
+            const statsRes = await (0, import_obsidian2.requestUrl)({
+              url: `${httpBase}/api/v1/stats`,
+              headers: { Authorization: `Bearer ${this.plugin.settings.authToken}` },
+              throw: false
+            });
+            if (statsRes.status === 401) {
+              new import_obsidian2.Notice("\u274C Token / Mot de passe incorrect ! Le serveur refuse la connexion.");
+              return;
+            }
+            new import_obsidian2.Notice("\u2705 Connexion et mot de passe valid\xE9s !");
+          }
           this.plugin.wsClient.disconnect(false);
           this.plugin.wsClient.connect();
         } catch (err) {
@@ -9535,6 +9725,24 @@ var SyncEngine = class {
     });
     return open;
   }
+  /**
+   * Only Markdown editors are tracked keystroke-by-keystroke by the CM6 binding.
+   * Canvas (and other FileView) saves land on disk without touching the Yjs doc,
+   * so they must be read back from disk even while open.
+   */
+  isMarkdownEditorOpen(rawPath) {
+    const path = normalizePath(rawPath);
+    if (!path)
+      return false;
+    let open = false;
+    this.app.workspace.iterateAllLeaves((leaf) => {
+      const view = leaf.view;
+      if (view instanceof import_obsidian3.MarkdownView && view.file && normalizePath(view.file.path) === path) {
+        open = true;
+      }
+    });
+    return open;
+  }
   async onLocalFileModified(file) {
     const cleanPath = normalizePath(file.path);
     if (!this.shouldSync(cleanPath))
@@ -9552,7 +9760,7 @@ var SyncEngine = class {
         return;
       }
     }
-    if (this.isOpenInEditor(cleanPath)) {
+    if (this.isMarkdownEditorOpen(cleanPath)) {
       return;
     }
     if (file.extension === "md" || file.extension === "txt" || file.extension === "canvas") {
@@ -9858,6 +10066,7 @@ var SyncEngine = class {
         this.trackSyncedFile(cleanRemotePath);
       }
     }
+    const syncedMap = this.getSyncedFilesMap();
     const localFiles = this.app.vault.getFiles();
     for (const file of localFiles) {
       const cleanLocalPath = normalizePath(file.path);
@@ -9873,6 +10082,22 @@ var SyncEngine = class {
         continue;
       }
       if (!remotePaths.has(cleanLocalPath)) {
+        if (syncedMap[cleanLocalPath]) {
+          this.lockPath(cleanLocalPath, 3e3);
+          this.renamedOrDeletedPaths.set(cleanLocalPath, null);
+          this.removeDoc(cleanLocalPath);
+          this.untrackSyncedFile(cleanLocalPath);
+          try {
+            await this.app.fileManager.trashFile(file);
+            this.recordHistory({
+              type: "file_event",
+              path: cleanLocalPath,
+              summary: `Trashed stale local file ${cleanLocalPath} (deleted or renamed remotely)`
+            });
+          } catch {
+          }
+          continue;
+        }
         if (!this.isReadOnly()) {
           this.trackSyncedFile(cleanLocalPath);
           this.serverKnownFiles.add(cleanLocalPath);
@@ -10036,11 +10261,25 @@ var SyncEngine = class {
       window.clearTimeout(timer);
       this.pendingLocalDebounce.delete(path);
     }
-    const doc2 = this.docs.get(path);
-    if (doc2) {
-      const text2 = doc2.getText("content").toString();
-      await this.writeToVaultSafely(path, text2);
+    const cleanPath = normalizePath(path);
+    const doc2 = this.docs.get(cleanPath);
+    if (!doc2)
+      return;
+    const yText = doc2.getText("content");
+    const docText = yText.toString();
+    const abstractFile = this.getFileByNormalizedPath(cleanPath);
+    if (abstractFile instanceof import_obsidian3.TFile) {
+      const diskContent = await this.app.vault.read(abstractFile);
+      const lastRemote = this.lastUpdatePerFile.get(cleanPath)?.timestamp ?? 0;
+      if (shouldPreferDiskContent(diskContent, docText, abstractFile.stat.mtime, lastRemote)) {
+        this.applyTextDiff(yText, diskContent);
+        return;
+      }
+      if (diskContent === docText) {
+        return;
+      }
     }
+    await this.writeToVaultSafely(cleanPath, yText.toString());
   }
   async writeToVaultSafely(path, content) {
     const cleanPath = normalizePath(path);
@@ -10086,6 +10325,11 @@ var SyncEngine = class {
       const file = this.getFileByNormalizedPath(cleanPath);
       if (action === "delete") {
         this.renamedOrDeletedPaths.set(cleanPath, null);
+        const pendingTimer = this.pendingOutgoingTimers.get(cleanPath);
+        if (pendingTimer !== void 0) {
+          window.clearTimeout(pendingTimer);
+          this.pendingOutgoingTimers.delete(cleanPath);
+        }
         if (file) {
           if (file instanceof import_obsidian3.TFile) {
             this.removeDoc(cleanPath);
@@ -10118,9 +10362,14 @@ var SyncEngine = class {
       if (action === "rename" && cleanOldPath) {
         if (!this.shouldSync(cleanPath) && !this.shouldSync(cleanOldPath))
           return;
-        this.lockPath(cleanPath, 3e3);
-        this.lockPath(cleanOldPath, 3e3);
+        this.lockPath(cleanPath, 5e3);
+        this.lockPath(cleanOldPath, 5e3);
         this.renamedOrDeletedPaths.set(cleanOldPath, cleanPath);
+        const pendingOldTimer = this.pendingOutgoingTimers.get(cleanOldPath);
+        if (pendingOldTimer !== void 0) {
+          window.clearTimeout(pendingOldTimer);
+          this.pendingOutgoingTimers.delete(cleanOldPath);
+        }
         const oldFile = this.getFileByNormalizedPath(cleanOldPath);
         if (oldFile && oldFile instanceof import_obsidian3.TFile) {
           const doc2 = this.docs.get(cleanOldPath);
@@ -10319,6 +10568,8 @@ var DEFAULT_SETTINGS = {
   autoConnect: true,
   enableLiveCursors: true,
   currentRole: "unknown",
+  savedAccounts: [],
+  activeAccountId: "",
   syncedFiles: {},
   vaultProfiles: [
     {

@@ -48,7 +48,7 @@
 1. Download `main.js`, `manifest.json`, and `styles.css` from the [**Latest Release**](https://github.com/Kurotsuki-Studio/Kurotsuki-Sync/releases/latest).
 2. Inside your Obsidian vault, create the folder:
    ```
-   <Your-Vault>/.obsidian/plugins/obsidian-kurotsuki-sync/
+   <Your-Vault>/.obsidian/plugins/kurotsuki-sync-themarcocara/
    ```
 3. Copy `main.js`, `manifest.json`, and `styles.css` into that directory.
 4. Reload Obsidian, open **Settings → Community plugins**, and toggle **Kurotsuki Sync** ON.

@@ -6,7 +6,7 @@ import * as Y from 'yjs';
 import { AwarenessManager } from '../src/awareness.js';
 import { readOnlyField, rebindEffect, remoteSyncAnnotation, setReadOnlyEffect } from '../src/cm6-collab.js';
 import { DEFAULT_SETTINGS, KurotsukiSettings, SyncHistoryEntry } from '../src/types.js';
-import { base64ToUint8Array, normalizePath, uint8ArrayToBase64 } from '../src/utils.js';
+import { base64ToUint8Array, normalizePath, shouldPreferDiskContent, uint8ArrayToBase64 } from '../src/utils.js';
 
 describe('Plugin Logic: Encoders, Selectors, and Awareness', () => {
   test('Base64 <-> Uint8Array roundtrip', () => {
@@ -352,6 +352,15 @@ describe('Plugin Logic: Encoders, Selectors, and Awareness', () => {
 
     const hasRebind = tr.effects.some((e) => e.is(rebindEffect));
     assert.strictEqual(hasRebind, true);
+  });
+
+  test('Canvas/local save wins over a stale Yjs doc when the disk is newer', () => {
+    // Local canvas save (disk mtime after the last remote update)
+    assert.strictEqual(shouldPreferDiskContent('disk-new', 'doc-old', 2000, 1000), true);
+    // Remote update landed after the disk write: keep the doc
+    assert.strictEqual(shouldPreferDiskContent('disk-old', 'doc-new', 1000, 2000), false);
+    // Identical content: no write either way
+    assert.strictEqual(shouldPreferDiskContent('same', 'same', 2000, 1000), false);
   });
 
   test('normalizePath: cross-platform slash and whitespace consistency', () => {

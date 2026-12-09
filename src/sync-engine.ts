@@ -1,7 +1,7 @@
 import { App, FileView, MarkdownView, Notice, TAbstractFile, TFile, TFolder, requestUrl } from 'obsidian';
 import * as Y from 'yjs';
 import { KurotsukiSettings, SyncHistoryEntry, WSMessage } from './types';
-import { base64ToUint8Array, normalizePath, uint8ArrayToBase64 } from './utils';
+import { base64ToUint8Array, normalizePath, shouldPreferDiskContent, uint8ArrayToBase64 } from './utils';
 import { KurotsukiWSClient } from './ws-client';
 
 export { base64ToUint8Array, normalizePath, uint8ArrayToBase64 } from './utils';
@@ -266,6 +266,24 @@ export class SyncEngine {
     return open;
   }
 
+  /**
+   * Only Markdown editors are tracked keystroke-by-keystroke by the CM6 binding.
+   * Canvas (and other FileView) saves land on disk without touching the Yjs doc,
+   * so they must be read back from disk even while open.
+   */
+  private isMarkdownEditorOpen(rawPath: string): boolean {
+    const path = normalizePath(rawPath);
+    if (!path) return false;
+    let open = false;
+    this.app.workspace.iterateAllLeaves((leaf) => {
+      const view = leaf.view;
+      if (view instanceof MarkdownView && view.file && normalizePath(view.file.path) === path) {
+        open = true;
+      }
+    });
+    return open;
+  }
+
   public async onLocalFileModified(file: TFile): Promise<void> {
     const cleanPath = normalizePath(file.path);
     if (!this.shouldSync(cleanPath)) return;
@@ -286,10 +304,11 @@ export class SyncEngine {
       }
     }
 
-    // IMPORTANT: If this file is currently open in ANY editor in Obsidian,
-    // the CM6 extension is ALREADY tracking every keystroke directly into Yjs!
-    // Do NOT read stale disk cache and do NOT overwrite Yjs while user is typing!
-    if (this.isOpenInEditor(cleanPath)) {
+    // IMPORTANT: If this file is open in a Markdown editor, the CM6 extension is
+    // ALREADY tracking every keystroke directly into Yjs! Do NOT read stale disk
+    // cache and do NOT overwrite Yjs while the user is typing. Canvas files are
+    // NOT tracked by CM6, so their saves must be read back from disk below.
+    if (this.isMarkdownEditorOpen(cleanPath)) {
       return;
     }
 
@@ -861,11 +880,29 @@ export class SyncEngine {
       window.clearTimeout(timer);
       this.pendingLocalDebounce.delete(path);
     }
-    const doc = this.docs.get(path);
-    if (doc) {
-      const text = doc.getText('content').toString();
-      await this.writeToVaultSafely(path, text);
+    const cleanPath = normalizePath(path);
+    const doc = this.docs.get(cleanPath);
+    if (!doc) return;
+
+    const yText = doc.getText('content');
+    const docText = yText.toString();
+    const abstractFile = this.getFileByNormalizedPath(cleanPath);
+
+    if (abstractFile instanceof TFile) {
+      const diskContent = await this.app.vault.read(abstractFile);
+      const lastRemote = this.lastUpdatePerFile.get(cleanPath)?.timestamp ?? 0;
+      if (shouldPreferDiskContent(diskContent, docText, abstractFile.stat.mtime, lastRemote)) {
+        // A local save (notably a Canvas `setData`) is newer than the doc.
+        // Adopt the disk content and do not write the stale doc back.
+        this.applyTextDiff(yText, diskContent);
+        return;
+      }
+      if (diskContent === docText) {
+        return;
+      }
     }
+
+    await this.writeToVaultSafely(cleanPath, yText.toString());
   }
 
   private async writeToVaultSafely(path: string, content: string): Promise<void> {

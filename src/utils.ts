@@ -32,3 +32,18 @@ export function normalizePath(path: string | null | undefined): string {
   if (!path) return '';
   return path.normalize('NFC').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
 }
+
+/**
+ * True when the file on disk is a newer local write than anything received from
+ * the relay, so a pending Yjs flush must take the disk content instead of writing
+ * its stale doc over it. Used for canvas files, where Obsidian saves directly to
+ * disk without going through the CM6 editor binding.
+ */
+export function shouldPreferDiskContent(
+  diskContent: string,
+  docContent: string,
+  fileMtime: number,
+  lastRemoteUpdate: number,
+): boolean {
+  return diskContent !== docContent && fileMtime >= lastRemoteUpdate;
+}
